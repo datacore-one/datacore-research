@@ -482,25 +482,92 @@ def track_publication(function):
     return run
 
 
-def _claude_json(prompt: str, timeout: int, label: str) -> Optional[Dict[str, Any]]:
-    """Run a headless Claude analysis and parse its JSON reply.
+def _creds_bin() -> str:
+    found = shutil.which('creds')
+    if found:
+        return found
+    local = DATA_DIR / '.datacore' / 'bin' / 'creds'
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else 'creds'
 
-    RUNS IN AN EMPTY DIRECTORY, DELIBERATELY. These calls used to run with
-    cwd=DATA_DIR, which makes the SDK load ~/Data/CLAUDE.md — and that file
-    instructs the agent to call plur_session_start before anything else.
-    PLUR is not connected in a headless run, so instead of returning JSON the
-    model spent its turn explaining that the MCP server was missing. Every item
-    then failed to parse and was skipped. These prompts are self-contained
-    text-in/JSON-out; they need no workspace, so they get none.
 
-    Uses text-only claude_agent_sdk.query() with a $0.50 budget cap.
-    asyncio.run() bridges the async SDK into the synchronous pipeline.
+def _openrouter_key() -> Optional[str]:
+    """Resolve OpenRouter API key via credential broker first, env var second."""
+    try:
+        r = subprocess.run(
+            [_creds_bin(), 'get', 'openrouter-api-key', '--consumer', 'research'],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    key = os.environ.get('OPENROUTER_API_KEY', '').strip()
+    return key or None
 
-    Reports what actually came back on a parse failure. The bare
-    "Expecting value: line 1 column 1 (char 0)" that this replaces was true
-    and useless — it described the symptom and hid the response that would
-    have identified the cause in one read.
-    """
+
+def _routing_choice() -> Tuple[str, Optional[str]]:
+    """Return (provider, model) from ~/.datacore/cos/model_routing.yaml if present."""
+    route_file = Path(os.environ.get(
+        'DATACORED_MODEL_ROUTING',
+        Path.home() / '.datacore' / 'cos' / 'model_routing.yaml',
+    ))
+    try:
+        import yaml
+        doc = yaml.safe_load(route_file.read_text(encoding='utf-8')) or {}
+    except Exception:
+        return ('anthropic', None)
+    if not isinstance(doc, dict):
+        return ('anthropic', None)
+    default = doc.get('default') if isinstance(doc.get('default'), dict) else {}
+    task = (doc.get('tasks') or {}).get('research') if isinstance(doc.get('tasks'), dict) else None
+    task = task if isinstance(task, dict) else {}
+    raw_provider = task.get('provider') or default.get('provider') or 'anthropic'
+    provider = str(raw_provider).strip().lower() or 'anthropic'
+    model = task.get('model') if task.get('model') is not None else (
+        None if task.get('provider') else default.get('model')
+    )
+    return (provider, str(model).strip() if model else None)
+
+
+def _openrouter_call(prompt: str, timeout: int, label: str, model: Optional[str]) -> Optional[str]:
+    """Bounded HTTPS POST to OpenRouter via secret_http (TLS, proxy, secret redaction)."""
+    key = _openrouter_key()
+    if not key:
+        log(f"  {label}: OpenRouter unavailable (no openrouter-api-key from broker or env)")
+        return None
+    chosen = model or os.environ.get('OPENROUTER_MODEL') or 'qwen/qwen3.8-27b'
+    payload = json.dumps({
+        'model': chosen,
+        'messages': [{'role': 'user', 'content': prompt}],
+        'temperature': 0.2,
+    }).encode('utf-8')
+    req = urllib.request.Request(
+        'https://openrouter.ai/api/v1/chat/completions',
+        data=payload,
+        headers={
+            'Authorization': f'Bearer {key}',
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+    try:
+        from secret_http import urlopen
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        body = json.loads(raw.decode('utf-8', errors='replace'))
+        choices = body.get('choices') or []
+        msg = choices[0].get('message') if choices and isinstance(choices[0], dict) else {}
+        content = msg.get('content') if isinstance(msg, dict) else None
+        if isinstance(content, str) and content.strip():
+            return content
+        log(f"  {label}: OpenRouter returned empty choices for {chosen}")
+        return None
+    except Exception as e:
+        log(f"  {label}: OpenRouter error ({chosen}): {type(e).__name__}: {str(e)[:200]}")
+        return None
+
+
+def _sdk_call(prompt: str, timeout: int, label: str) -> Optional[str]:
     async def _run(workdir: str) -> Optional[str]:
         options = ClaudeAgentOptions(
             **claude_text_options(),
@@ -510,9 +577,6 @@ def _claude_json(prompt: str, timeout: int, label: str) -> Optional[Dict[str, An
         async for msg in _sdk_query(prompt=prompt, options=options):
             if isinstance(msg, _SdkResultMessage):
                 if msg.is_error:
-                    # The subtype names the cause (error_max_budget_usd, error_max_turns,
-                    # error_during_execution); `errors` is often empty, and "<no detail>"
-                    # alone failed the same items every morning with nothing to act on.
                     errs = '; '.join(msg.errors or []) or (getattr(msg, 'result', None) or '')
                     log(f"  {label}: SDK returned error: subtype={getattr(msg, 'subtype', '?')} "
                         f"cost=${getattr(msg, 'total_cost_usd', 0) or 0:.2f} {errs[:200] or '<no detail>'}")
@@ -532,15 +596,47 @@ def _claude_json(prompt: str, timeout: int, label: str) -> Optional[Dict[str, An
 
     if output is None:
         return None
-    output = output.strip()
-
     # ops_markers: auth failures can surface as plain text even when is_error=False.
-    # Its docstring requires every caller of the SDK in this repo to check the list.
+    # Checking here lets _claude_json fall back to OpenRouter and avoids false positives
+    # on OpenRouter article summaries that mention words like "unauthorized".
     low = output.lower()
     for marker in AUTH_FAILURE_MARKERS:
         if marker in low:
             log(f"  {label}: AUTH FAILURE in SDK result text: {output[:200]!r}")
             return None
+    return output
+
+
+def _claude_json(prompt: str, timeout: int, label: str) -> Optional[Dict[str, Any]]:
+    """Run a headless analysis and parse its JSON reply.
+
+    Respects ~/.datacore/cos/model_routing.yaml (default/tasks.research) so hosts
+    routed to OpenRouter call OpenRouter first and fall back to Claude SDK only if
+    OpenRouter fails (and vice versa). Local/unsupported providers fail closed
+    without silently leaking to cloud.
+
+    Claude SDK calls RUN IN AN EMPTY DIRECTORY, DELIBERATELY. These calls used
+    to run with cwd=DATA_DIR, which makes the SDK load ~/Data/CLAUDE.md — and
+    that file instructs the agent to call plur_session_start before anything
+    else. These prompts are self-contained text-in/JSON-out; they need no
+    workspace, so they get none.
+    """
+    provider, routed_model = _routing_choice()
+    if provider == 'openrouter':
+        output = _openrouter_call(prompt, timeout, label, routed_model)
+        if output is None:
+            output = _sdk_call(prompt, timeout, label)
+    elif provider == 'anthropic':
+        output = _sdk_call(prompt, timeout, label)
+        if output is None:
+            output = _openrouter_call(prompt, timeout, label, None)
+    else:
+        log(f"  {label}: unsupported model provider {provider!r} in model_routing.yaml (refusing cloud fallback)")
+        return None
+
+    if output is None:
+        return None
+    output = output.strip()
 
     output = re.sub(r'^```json\s*', '', output)
     output = re.sub(r'\s*```\s*$', '', output)
