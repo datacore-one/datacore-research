@@ -30,7 +30,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA = Path(__file__).resolve().parents[2]
+DATA = next(
+    (p for p in Path(__file__).resolve().parents if (p / ".datacore" / "lib").is_dir()),
+    Path(__file__).resolve().parents[2],
+)
 SPACE_RE = re.compile(r"^\d+-[\w.-]+$")
 IGNORE_LINE = "/media/"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]

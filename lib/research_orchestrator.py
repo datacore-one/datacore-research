@@ -397,7 +397,19 @@ def fetch_url(url: str) -> Optional[str]:
 
 # ---- Process single item with Claude ----
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent.parent / 'lib'))
+_dc_root = next(
+    (p for p in Path(__file__).resolve().parents if (p / '.datacore' / 'lib').is_dir()),
+    Path(__file__).resolve().parents[4] if len(Path(__file__).resolve().parents) > 4 else Path(__file__).resolve().parents[-1],
+)
+for _extra in (
+    _dc_root / '.datacore' / 'lib',
+    _dc_root / '.datacore' / 'modules' / 'dev' / 'lib',
+    _dc_root / '.datacore' / 'modules' / 'datacortex' / 'lib',
+    _dc_root / '.datacore' / 'modules' / 'telegram' / 'lib',
+    Path(__file__).resolve().parent,
+):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
 from ops_markers import AUTH_FAILURE_MARKERS  # noqa: E402
 from text_model import claude_text_options
 from generated_notes import create_note as _create_note

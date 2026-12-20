@@ -67,11 +67,29 @@ def declared_proxy():
     return parsed.hostname, port
 
 
+def _datacore_root() -> str:
+    env = os.environ.get("DATACORE_ROOT")
+    if env:
+        return env
+    here = os.path.abspath(__file__)
+    cur = os.path.dirname(here)
+    while True:
+        if os.path.isdir(os.path.join(cur, ".datacore", "lib")) or os.path.isfile(
+            os.path.join(cur, ".datacore", "config", "egress.local.yaml")
+        ):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.dirname(os.path.dirname(os.path.dirname(here)))
+
+
 def _declared_in_file() -> str:
     """`proxy: http://host:port` from this install's own, untracked
     `.datacore/config/egress.local.yaml` -- for a machine whose scheduled jobs
     get no environment of their own choosing. One line, no YAML features."""
-    root = os.environ.get("DATACORE_ROOT") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    root = _datacore_root()
     try:
         with open(os.path.join(root, ".datacore", "config", "egress.local.yaml"), encoding="utf-8") as f:
             for line in f.read(4096).splitlines():
