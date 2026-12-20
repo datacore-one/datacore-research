@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "modules" / "dev" / "lib"))
 import fleet_reach  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
