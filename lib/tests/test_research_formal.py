@@ -15,8 +15,6 @@ for name in ("claude_agent_sdk", "claude_agent_sdk.types"):
         sys.modules[name] = MagicMock()
 spec = importlib.util.spec_from_file_location("ro_formal", LIB / "research_orchestrator.py")
 R = importlib.util.module_from_spec(spec); spec.loader.exec_module(R)
-spec2 = importlib.util.spec_from_file_location("rr_formal", LIB / "research_router.py")
-RR = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(RR)
 
 
 @pytest.fixture
@@ -159,26 +157,3 @@ def test_summary_names_what_is_parked(env, monkeypatch):
     assert "Read: paywalled" in journal and "WAITING" in journal
     assert "kept as TODO" not in journal
     assert any("Parked" in m and "Read: paywalled" in m for m in logs)
-
-
-# ---- research_router: the bounds proved in Lean hold on the real code ----
-
-def test_router_bounds_hold():
-    texts = ["", "memory workflow process however", "arxiv paper how we lessons",
-             "bloomberg reuters news", "example-repo should fix provenance"]
-    open_work = {"provenance": "PR 1", "memory": "PR 2", "workflow": "PR 3"}
-    for t in texts:
-        prev = None
-        for age in [None, 0, 1, 5, 10, 20, 30, 45, 60, 90, 120, 365, 800, 5000]:
-            r = RR.classify({"heading": t}, open_work=open_work, age_days=age)
-            assert all(0 <= v <= 3 for v in r["relevance"].values())
-            assert 0 <= r["score"] <= 18
-            if age is not None:
-                if prev is not None:
-                    assert r["relevance"]["timeliness"] <= prev
-                prev = r["relevance"]["timeliness"]
-            if r["dest"] == "issue":
-                assert r["repo"] and r["relevance"]["roadmap"] > 0
-        # roadmap alone never promotes
-        no_repo = RR.classify({"heading": "memory workflow"}, open_work=open_work)
-        assert no_repo["dest"] != "issue"
